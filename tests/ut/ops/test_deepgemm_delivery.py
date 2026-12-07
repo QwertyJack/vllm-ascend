@@ -4,6 +4,7 @@
 
 import importlib.util
 import os
+import subprocess
 import sys
 from pathlib import Path
 from shlex import split
@@ -154,3 +155,28 @@ def test_explicit_native_toolchain_is_preserved(monkeypatch):
     compat = ROOT / "csrc/deepgemm/gemm_syrk_compat.h"
     assert split(env["CFLAGS"]) == ["-O2", "-include", str(compat)]
     assert env["LDFLAGS"] == "-Wl,--as-needed"
+
+
+def test_build_patches_private_source_and_refreshes_it(tmp_path):
+    builder = load_file("test_builder_stage", ROOT / "tools/deepgemm/build.py")
+    builder.__file__ = str(tmp_path / "build.py")
+    patches = tmp_path / "patches"
+    patches.mkdir()
+    (patches / "fix.patch").write_text("--- a/csrc/kernel.hpp\n+++ b/csrc/kernel.hpp\n@@ -1 +1 @@\n-old\n+fixed\n")
+    source = tmp_path / "checkout"
+    for directory in ("csrc", "deep_gemm", "scripts", "third-party"):
+        (source / directory).mkdir(parents=True)
+    for filename in ("setup.py", "LICENSE"):
+        (source / filename).write_text("fixture\n")
+    original = source / "csrc/kernel.hpp"
+    original.write_text("old\n")
+    staged = builder.prepare_source(source, tmp_path / "build")
+    assert (staged / "csrc/kernel.hpp").read_text() == "fixed\n"
+    assert original.read_text() == "old\n"
+    (staged / "csrc/stale.hpp").touch()
+    builder.prepare_source(source, tmp_path / "build")
+    assert not (staged / "csrc/stale.hpp").exists()
+    assert (staged / "csrc/kernel.hpp").read_text() == "fixed\n"
+    original.write_text("incompatible upstream\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        builder.prepare_source(source, tmp_path / "build")

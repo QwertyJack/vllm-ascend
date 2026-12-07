@@ -1,0 +1,66 @@
+--- a/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
++++ b/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
+@@ -23,7 +23,7 @@
+         num_q_tokens(num_q_tokens), num_max_sparse_blocks(num_max_sparse_blocks), sparse_block_kv(sparse_block_kv),
+         page_kv(page_kv), num_ai_cores(num_ai_cores), is_fp4(is_fp4) {
+         using namespace layout::paged_sparse_mqa_logits;
+-        DJ_HOST_ASSERT(num_ai_cores >= 1 && num_ai_cores <= 32);
++        DJ_HOST_ASSERT(num_ai_cores >= 1);
+         DJ_HOST_ASSERT(num_max_sparse_blocks > 0 && num_max_sparse_blocks <= kMaxOutputTokens / sparse_block_kv);
+         const uint64_t num_ranges = 2 * num_ai_cores, row_capacity = kMaxOutputTokens / sparse_block_kv;
+         const uint64_t num_records = num_ranges * ceil_div<uint64_t>(num_q_tokens, num_ranges) *
+--- a/deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp
++++ b/deep_gemm/include/deep_gemm/paged_sparse_mqa_logits_metadata.hpp
+@@ -367,14 +367,17 @@
+ template <uint32_t kNumAICores>
+ __simt_vf__ __launch_bounds__(32) inline void find_prepare_range(__ubuf__ volatile uint64_t* ub_range_costs, uint32_t aiv_idx) {
+     const uint32_t lane_idx = threadIdx.x, core_idx = aiv_idx / 2;
+-    uint64_t lane_costs[2], cost_prefixes[2];
+-    #pragma unroll
+-    for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
+-        lane_costs[batch_idx] = lane_idx + batch_idx * 32 < 2 * kNumAICores ? ub_range_costs[lane_idx + batch_idx * 32] : 0;
+-        cost_prefixes[batch_idx] = warp_prefix_sum(lane_costs[batch_idx], lane_idx);
+-    }
+-    cost_prefixes[1] += asc_shfl(cost_prefixes[0], 31);
+-    const uint64_t total_cost = asc_shfl(cost_prefixes[1], 31);
++    constexpr uint32_t kWarpSize = 32;
++    constexpr uint32_t kNumBatches = (2 * kNumAICores + kWarpSize - 1) / kWarpSize;
++    uint64_t lane_costs[kNumBatches], cost_prefixes[kNumBatches];
++    uint64_t total_cost = 0;
++    #pragma unroll
++    for (uint32_t batch_idx = 0; batch_idx < kNumBatches; ++ batch_idx) {
++        const uint32_t range_idx = lane_idx + batch_idx * kWarpSize;
++        lane_costs[batch_idx] = range_idx < 2 * kNumAICores ? ub_range_costs[range_idx] : 0;
++        cost_prefixes[batch_idx] = total_cost + warp_prefix_sum(lane_costs[batch_idx], lane_idx);
++        total_cost = asc_shfl(cost_prefixes[batch_idx], kWarpSize - 1);
++    }
+     const uint64_t search_cost = (total_cost * core_idx + kNumAICores - 1) / kNumAICores;
+     auto ub_cursor = reinterpret_cast<__ubuf__ volatile PrepareCursor*>(ub_range_costs);
+     if (lane_idx == 0) {
+@@ -385,10 +388,10 @@
+         }
+     }
+     #pragma unroll
+-    for (uint32_t batch_idx = 0; batch_idx < 2; ++ batch_idx) {
++    for (uint32_t batch_idx = 0; batch_idx < kNumBatches; ++ batch_idx) {
+         if (cost_prefixes[batch_idx] - lane_costs[batch_idx] <= search_cost && search_cost < cost_prefixes[batch_idx]) {
+             ub_cursor->cost_prefix = cost_prefixes[batch_idx] - lane_costs[batch_idx];
+-            ub_cursor->prepare_idx = lane_idx + batch_idx * 32;
++            ub_cursor->prepare_idx = lane_idx + batch_idx * kWarpSize;
+         }
+     }
+ }
+@@ -527,10 +530,11 @@
+ ) {
+     asc_init();
+     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
+-    static_assert(kNumMaxSparseBlocks <= kRowCapacity && kNumAIVs <= 64);
+-    static_assert(kNumAIVs * sizeof(uint64_t) <= kMetadataAlignmentBytes);
++    static_assert(kNumMaxSparseBlocks <= kRowCapacity);
++    static_assert(kNumAIVs > 0 && kNumAIVs % 2 == 0);
+     static_assert((24 * kRowCapacity + 256) * sizeof(uint32_t) + sizeof(LocalHeader) + 1024 <= kSparseUBBytes);
+     __ubuf__ uint32_t ub_workspace[24 * kRowCapacity + 256], ub_header_storage[sizeof(LocalHeader) / sizeof(uint32_t)];
++    static_assert(kNumAIVs * sizeof(uint64_t) <= sizeof(ub_workspace));
+     auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(ub_header_storage);
+     const uint32_t aiv_idx = asc_get_block_idx();
+     const uint32_t first = (aiv_idx * num_q_tokens + kNumAIVs - 1) / kNumAIVs;

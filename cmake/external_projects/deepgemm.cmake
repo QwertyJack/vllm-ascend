@@ -21,6 +21,7 @@ endif()
 
 set(_dg_build "${CMAKE_CURRENT_BINARY_DIR}/deepgemm_C")
 set(_dg_builder "${CMAKE_CURRENT_LIST_DIR}/../../tools/deepgemm/build.py")
+file(GLOB _dg_patches CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/../../tools/deepgemm/patches/*.patch")
 file(GLOB_RECURSE _dg_inputs CONFIGURE_DEPENDS
   "${deepgemm_SOURCE_DIR}/csrc/*" "${deepgemm_SOURCE_DIR}/deep_gemm/*.py"
   "${deepgemm_SOURCE_DIR}/deep_gemm/include/*" "${deepgemm_SOURCE_DIR}/scripts/*.py"
@@ -29,7 +30,7 @@ add_custom_command(
   OUTPUT "${_dg_build}/.built"
   COMMAND "${PYTHON_EXECUTABLE}" "${_dg_builder}" "${deepgemm_SOURCE_DIR}" "${_dg_build}"
   COMMAND "${CMAKE_COMMAND}" -E touch "${_dg_build}/.built"
-  DEPENDS "${_dg_builder}" "${CMAKE_CURRENT_LIST_DIR}/../../csrc/deepgemm/gemm_syrk_compat.h"
+  DEPENDS "${_dg_builder}" ${_dg_patches} "${CMAKE_CURRENT_LIST_DIR}/../../csrc/deepgemm/gemm_syrk_compat.h"
           "${CMAKE_CURRENT_LIST_FILE}" "${deepgemm_SOURCE_DIR}/setup.py" ${_dg_inputs}
   COMMENT "Building DeepGEMM-Ascend with its native Torch extension"
   VERBATIM)

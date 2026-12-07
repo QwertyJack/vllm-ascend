@@ -48,7 +48,27 @@ def native_build_env():
     return env
 
 
+def prepare_source(source, build_dir):
+    """Apply bundled fixes to a private copy, including for DEEPGEMM_SRC_DIR."""
+    staged = build_dir / "source"
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True)
+    for name in ("csrc", "deep_gemm", "scripts", "third-party"):
+        shutil.copytree(source / name, staged / name, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    for name in ("setup.py", "LICENSE"):
+        shutil.copy2(source / name, staged / name)
+    for patch in sorted(Path(__file__).with_name("patches").glob("*.patch")):
+        subprocess.run(
+            ["git", "apply", "--unsafe-paths", f"--directory={staged}", str(patch)],
+            cwd=build_dir,
+            check=True,
+        )
+    return staged
+
+
 def build(source, build_dir):
+    source = prepare_source(source, build_dir)
     subprocess.run(
         [sys.executable, "setup.py", "build", "--build-base", str(build_dir), "--build-lib", str(build_dir / "python")],
         cwd=source,
