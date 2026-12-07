@@ -1,0 +1,9 @@
+pr: 27
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 C1 sparse indexing can use all 36 AI cores on Ascend 950DT.
+      With 64 decode requests per rank, paged sparse MQA operator benchmarks
+      show 4.5–7.8% lower metadata-plus-first-call latency than the 32-core baseline.
+    model: DeepSeek V4.1
+    hardware: [A5]
