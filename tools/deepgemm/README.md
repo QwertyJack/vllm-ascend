@@ -29,21 +29,3 @@ automatically. With `--no-build-isolation`, install them first using
 
 Run `python tools/deepgemm/verify_install.py` to check the installed extension
 and JIT headers.
-
-## Paged sparse MQA validation
-
-On Ascend 950, run the regression and BS=64 microbenchmark against the built
-package:
-
-```bash
-python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_deepgemm_paged_sparse_mqa.py
-python tests/e2e/nightly/single_node/ops/singlecard_ops/benchmark_deepgemm_paged_sparse_mqa.py --cores 32 --output core32.json
-python tests/e2e/nightly/single_node/ops/singlecard_ops/benchmark_deepgemm_paged_sparse_mqa.py --cores 36 --output core36.json
-```
-
-The benchmark uses FP4, 32 query heads, head dimension 128, sparse block size 8,
-page size 128, and 2048 candidate blocks. It checks FIRST and REUSE against a CPU
-reference, then records NPU graph timings for metadata preparation, FIRST
-(including KV preparation), REUSE, and preparation + FIRST. Each result is the
-median of seven samples of 100 calls with repeated inputs and warm caches.
-Compare separate baseline and patched builds using separate JIT cache directories.
