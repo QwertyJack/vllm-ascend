@@ -768,6 +768,7 @@ def _chunk(
 )
 def test_stateless_tail_replay_plan(state, q, seq, prefill, expect_skip, expect_kept, expect_floor, expect_compact):
     state.layers.window = 128
+    state.config.scheduler_config.max_num_batched_tokens = 8192
     plan = state._build_replay_plan(_chunk(q, seq, prefill))
     assert plan.skip_all_local is expect_skip
     assert plan.kept_lens.tolist() == [expect_kept]
@@ -780,12 +781,20 @@ def test_stateless_tail_replay_plan(state, q, seq, prefill, expect_skip, expect_
     ("case", "expect_skip"),
     [
         ("eager", True),
+        ("eager_vl_model", True),
         ("dspark", True),
+        ("non_dspark_spec", True),
         ("mooncake_pull_producer", True),
-        ("cudagraph_full_decode_only", False),
+        ("cudagraph_full_decode_only", True),
+        ("cudagraph_full_decode_only_within_margin", False),
+        ("cudagraph_full_decode_only_vl_model", False),
+        ("cudagraph_full", False),
+        ("priority_policy", False),
+        ("min_cut_step_too_small", False),
+        ("long_prefill_threshold_too_small", False),
+        ("spec_draft_slots_exhaust_budget", False),
         ("pcp", False),
         ("pp", False),
-        ("non_dspark_spec", False),
         ("mm_req", False),
         ("keeps_rows", False),
         ("kv_push", False),
@@ -797,27 +806,61 @@ def test_stateless_tail_replay_plan(state, q, seq, prefill, expect_skip, expect_
     ],
 )
 def test_tail_skip_guards(state, monkeypatch, case, expect_skip):
-    # state.layers.window == 2 => 2 * window == 4; chunk [0, 8) with prefill=12 is far.
+    # state.layers.window == 2 => eager margin is 2 * window == 4; chunk [0, 8) with prefill=12 is far.
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
         MooncakePullConnector,
         MooncakePushConnector,
     )
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 
+    prefill_len = 12
     if case == "keeps_rows":
         state.keeps_rows[0] = True
     elif case == "mm_req":
         state.has_mm_req[0] = True
+    elif case == "eager_vl_model":
+        state.config.model_config = SimpleNamespace(supports_multimodal_inputs=True)
     elif case == "pp":
         state.config.parallel_config.pipeline_parallel_size = 2
     elif case == "pcp":
         state.config.parallel_config.prefill_context_parallel_size = 2
     elif case == "cudagraph_full_decode_only":
-        state.config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+        # max_graph_tokens=4 => margin=4+4=8; prefill=16 leaves 8 >= 8 so chunk [0, 8) skips.
+        state.config.compilation_config = SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, max_cudagraph_capture_size=4
+        )
+        prefill_len = 16
+    elif case == "cudagraph_full_decode_only_within_margin":
+        # max_graph_tokens=4 => margin=8; prefill=15 leaves 7 < 8 so chunk [0, 8) straddles instead of skipping.
+        state.config.compilation_config = SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, max_cudagraph_capture_size=4
+        )
+        prefill_len = 15
+    elif case == "cudagraph_full_decode_only_vl_model":
+        state.config.compilation_config = SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, max_cudagraph_capture_size=4
+        )
+        state.config.model_config = SimpleNamespace(supports_multimodal_inputs=True)
+        prefill_len = 16
+    elif case == "cudagraph_full":
+        state.config.compilation_config = SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL, max_cudagraph_capture_size=4
+        )
+        prefill_len = 16
+    elif case == "priority_policy":
+        state.config.scheduler_config.policy = "priority"
+    elif case == "min_cut_step_too_small":
+        state.config.scheduler_config.max_num_batched_tokens = 2
+    elif case == "long_prefill_threshold_too_small":
+        state.config.scheduler_config.long_prefill_token_threshold = 2
+    elif case == "spec_draft_slots_exhaust_budget":
+        state.config.speculative_config = SimpleNamespace(
+            max_num_new_slots_for_drafting=5, enable_adaptive_verification=True, num_speculative_tokens=3
+        )
     elif case == "dspark":
-        state.config.speculative_config = SimpleNamespace(use_dspark=lambda: True)
+        state.config.speculative_config = SimpleNamespace(use_dspark=lambda: True, max_num_new_slots_for_drafting=2)
     elif case == "non_dspark_spec":
-        state.config.speculative_config = SimpleNamespace(use_dspark=lambda: False)
+        state.config.speculative_config = SimpleNamespace(use_dspark=lambda: False, max_num_new_slots_for_drafting=2)
     elif case in ("mooncake_pull_producer", "kv_push", "kv_uninitialized", "kv_consumer", "kv_unknown_worker"):
         is_consumer = case == "kv_consumer"
         state.config.kv_transfer_config = SimpleNamespace(is_kv_producer=not is_consumer, is_kv_consumer=is_consumer)
@@ -833,17 +876,46 @@ def test_tail_skip_guards(state, monkeypatch, case, expect_skip):
         monkeypatch.setattr(replay_mod, "get_kv_transfer_group", lambda: conn)
 
     state.prepare(
-        _chunk(8, 8, 12, prefilling=(case != "decode")), CUDAGraphMode.NONE, for_capture=(case == "for_capture")
+        _chunk(8, 8, prefill_len, prefilling=(case != "decode")),
+        CUDAGraphMode.NONE,
+        for_capture=(case == "for_capture"),
     )
     assert state.layers.skip_decoder is expect_skip
-    if not expect_skip and case not in ("keeps_rows", "decode", "for_capture"):
+    if case == "cudagraph_full_decode_only_within_margin":
+        # tail_start = 15 - 8 = 7 => keeps 1 straddling row (index 7) with floor 7.
+        assert state.num_actual_tokens == 1
+    elif not expect_skip and case not in ("keeps_rows", "decode", "for_capture"):
         # Disabled cases must preserve original window-sized compaction without tail-skip trimming.
         assert state.num_actual_tokens == 2
 
 
-@pytest.mark.parametrize("peer_skips", [True, False])
-def test_dp_veto_falls_back_to_padded_one_row_plan(state, monkeypatch, peer_skips):
+@pytest.mark.parametrize(
+    ("peer_flags", "local_dummy", "expect_skip", "expect_veto_fallback"),
+    [
+        pytest.param(
+            replay_mod._DP_FLAG_COMPACT | replay_mod._DP_FLAG_CAN_SKIP | replay_mod._DP_FLAG_WANTS_SKIP,
+            False,
+            True,
+            False,
+            id="both-far-skip",
+        ),
+        pytest.param(replay_mod._DP_FLAG_CAN_SKIP, False, True, False, id="peer-idle-dummy-joins-skip"),
+        pytest.param(
+            replay_mod._DP_FLAG_COMPACT | replay_mod._DP_FLAG_CAN_SKIP | replay_mod._DP_FLAG_WANTS_SKIP,
+            True,
+            True,
+            False,
+            id="local-idle-dummy-joins-skip",
+        ),
+        pytest.param(replay_mod._DP_FLAG_CAN_SKIP, True, False, False, id="all-dummy-does-not-skip"),
+        pytest.param(replay_mod._DP_FLAG_COMPACT, False, False, True, id="peer-veto-falls-back-to-padded-one-row"),
+    ],
+)
+def test_dp_veto_falls_back_to_padded_one_row_plan(
+    state, monkeypatch, peer_flags, local_dummy, expect_skip, expect_veto_fallback
+):
     state.layers.window = 128
+    state.config.scheduler_config.max_num_batched_tokens = 8192
     state.config.parallel_config.data_parallel_size = 2
     state.config.parallel_config.tensor_parallel_size = 4
     state.rows = torch.zeros(256, dtype=torch.int64)
@@ -854,13 +926,11 @@ def test_dp_veto_falls_back_to_padded_one_row_plan(state, monkeypatch, peer_skip
     monkeypatch.setattr(
         replay_mod.dist,
         "all_reduce",
-        lambda t, group=None: t.__setitem__(
-            (slice(None), 1), torch.tensor([int(not peer_skips) | (int(peer_skips) << 1), 4], dtype=torch.int32)
-        ),
+        lambda t, group=None: t.__setitem__((slice(None), 1), torch.tensor([peer_flags, 4], dtype=torch.int32)),
     )
-    state.prepare(_chunk(200, 200, 500), CUDAGraphMode.NONE)
-    assert state.layers.skip_decoder is peer_skips
-    if peer_skips:
+    state.prepare(_chunk(200, 200, 500, prefilling=not local_dummy, dummy=local_dummy), CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is expect_skip
+    if expect_skip or not expect_veto_fallback:
         state._gather.assert_not_called()
     else:
         assert state.num_actual_tokens == 1
@@ -881,6 +951,7 @@ def test_dp_veto_falls_back_to_padded_one_row_plan(state, monkeypatch, peer_skip
 )
 def test_floor_only_preserves_tp_padding_phase_and_cut_visibility(state, monkeypatch, q, seq, padded, runs_as_decode):
     state.layers.window = 128
+    state.config.scheduler_config.max_num_batched_tokens = 8192
     state.layers.first_swa_prefix = "cut.swa"
     state.config.model_config = SimpleNamespace(max_model_len=1024)
     state.config.parallel_config.data_parallel_size = 2
